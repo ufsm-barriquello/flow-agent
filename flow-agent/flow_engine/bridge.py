@@ -41,7 +41,7 @@ class ExtensionBridge:
         self._clients: dict[str, websockets.WebSocketServerProtocol] = {}  # client_id -> WebSocket
         self._tokens: dict[str, str] = {}         # client_id -> flowKey
         self._states: dict[str, str] = {}         # client_id -> state ('idle' | 'running')
-        self._tiers: dict[str, str] = {}          # client_id -> sku ('G1_FREEMIUM' free | 'G1_TIER1' pro)
+        self._tiers: dict[str, str] = {}          # client_id -> Google Flow SKU
         self._credits: dict[str, int] = {}        # client_id -> last-known credit balance
         self._pending: dict[str, asyncio.Future] = {}
         self._connected = asyncio.Event()
@@ -102,7 +102,8 @@ class ExtensionBridge:
     def _is_free(self, cid) -> bool:
         """Free-tier client? Freemium accounts are spent first so paid/pro
         credits are preserved. Unknown tier is treated as free (spend it early)."""
-        return self._tiers.get(cid, "G1_FREEMIUM") != "G1_TIER1"
+        tier = self._tiers.get(cid)
+        return tier is None or tier == "G1_FREEMIUM"
 
     def _select_client(self) -> str | None:
         """Selects the best connected client to route a request to.
@@ -110,8 +111,8 @@ class ExtensionBridge:
           1. Idle clients with captured tokens (free tier before pro).
           2. Any connected client with a captured token (free before pro).
           3. Any connected client.
-        Free (G1_FREEMIUM) clients are always drained before paid (G1_TIER1)
-        ones so pro credits are only touched once free credits run out.
+        Free (G1_FREEMIUM) clients are always drained before paid/monthly
+        ones so reserved credits are only touched once free credits run out.
         """
         connected_ids = list(self._clients.keys())
         if not connected_ids:
