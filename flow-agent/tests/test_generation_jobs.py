@@ -1,4 +1,5 @@
 import base64
+import json
 import os
 import tempfile
 import unittest
@@ -151,6 +152,46 @@ class GenerationJobTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first, polled)
         self.assertEqual(paid_submit.await_count, 1)
         self.assertEqual(should_not_run.await_count, 0)
+
+    async def test_failed_download_persists_remote_id_and_recovers_without_resubmit(self):
+        paid_submit = AsyncMock(return_value=["recoverable-media-1"])
+        request = VideoGenerationRequest(prompt="recover after download failure")
+
+        with (
+            patch.object(generation, "get_active_bridge", AsyncMock(return_value=FakeBridge())),
+            patch("flow_engine.generators.t2v.generate_video", paid_submit),
+            patch("flow_engine.generators.common.poll_status", AsyncMock(return_value=True)),
+            patch("flow_engine.generators.common.download_video", AsyncMock(return_value=False)),
+        ):
+            with self.assertRaises(HTTPException) as failed:
+                await generation.openai_generate_video(request, "client-test", "recoverable-key")
+        self.assertEqual(failed.exception.status_code, 500)
+
+        jobs_path = os.path.join(self.tempdir.name, ".flow-generation-jobs.json")
+        with open(jobs_path, encoding="utf-8") as handle:
+            jobs = json.load(handle)["jobs"]
+        job_id, failed_job = next(iter(jobs.items()))
+        self.assertEqual(failed_job["status"], "failed")
+        self.assertEqual(failed_job["remote_media_ids"], ["recoverable-media-1"])
+
+        async def successful_download(_bridge, _media_id, path):
+            with open(path, "wb") as handle:
+                handle.write(MP4)
+            return True
+
+        with (
+            patch.object(generation, "get_active_bridge", AsyncMock(return_value=FakeBridge())),
+            patch("flow_engine.generators.t2v.generate_video", AsyncMock(side_effect=AssertionError("resubmitted"))),
+            patch("flow_engine.generators.common.poll_status", AsyncMock(return_value=True)),
+            patch("flow_engine.generators.common.download_video", successful_download),
+            patch.object(generation, "publish", _publish),
+            patch.object(generation, "append_to_history", _append_history),
+        ):
+            recovered = await generation.recover_video_generation(job_id, "client-test")
+
+        self.assertEqual(recovered["status"], "succeeded")
+        self.assertEqual(recovered["data"][0]["media_id"], "recoverable-media-1")
+        self.assertEqual(paid_submit.await_count, 1)
 
 
 if __name__ == "__main__":

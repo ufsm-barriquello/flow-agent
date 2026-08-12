@@ -371,7 +371,7 @@ async def openai_generate_video(
     await job_store.put(job_id, pending)
 
     try:
-        generated = await _generate_video(req, x_client_id)
+        generated = await _generate_video(req, x_client_id, job_id=job_id)
     except HTTPException as exc:
         error = {"status_code": exc.status_code, "detail": str(exc.detail)}
         await job_store.update(job_id, status="failed", error=error)
@@ -406,7 +406,55 @@ async def get_video_generation(job_id: str):
     return job
 
 
-async def _generate_video(req: VideoGenerationRequest, x_client_id: Optional[str] = None):
+@router.post(
+    "/v1/videos/generations/{job_id}/recover",
+    dependencies=[Depends(verify_api_key)],
+    response_model=VideoGenerationResult,
+)
+async def recover_video_generation(
+    job_id: str,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-Id"),
+):
+    """Retry polling/downloading an already-paid generation without resubmitting it."""
+    job_store = get_job_store(OUTPUT_DIR)
+    job = await job_store.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Video generation job not found: {job_id}")
+    media_ids = list(job.get("remote_media_ids") or [])
+    if not media_ids:
+        raise HTTPException(status_code=409, detail="Job has no persisted remote media IDs to recover.")
+    client_id = _header_string(x_client_id) or job.get("client_id")
+    target_client_id_var.set(client_id)
+    bridge = await get_active_bridge()
+    project_id = job.get("project_id") or os.environ.get("DEFAULT_PROJECT", DEFAULT_PROJECT)
+    await job_store.update(job_id, status="processing", error=None)
+    try:
+        generated = await _download_video_media(
+            bridge, media_ids, project_id, job.get("prompt", "Recovered video generation")
+        )
+    except HTTPException as exc:
+        error = {"status_code": exc.status_code, "detail": str(exc.detail)}
+        await job_store.update(job_id, status="failed", error=error)
+        raise
+    result = dict(generated)
+    result.update(
+        job_id=job_id,
+        status="succeeded",
+        remote_media_ids=media_ids,
+        project_id=project_id,
+        client_id=client_id,
+        prompt=job.get("prompt"),
+    )
+    await job_store.put(job_id, result)
+    return result
+
+
+async def _generate_video(
+    req: VideoGenerationRequest,
+    x_client_id: Optional[str] = None,
+    *,
+    job_id: Optional[str] = None,
+):
     """Generate videos from a prompt (and optional start image)."""
     target_client_id_var.set(x_client_id)
     active_bridge = await get_active_bridge()
@@ -584,6 +632,30 @@ async def _generate_video(req: VideoGenerationRequest, x_client_id: Optional[str
     if not media_ids:
         raise HTTPException(status_code=400, detail="Video generation failed to submit.")
 
+    # Persist the paid remote result before polling or downloading. If either
+    # downstream step fails, the job can be recovered without another charge.
+    if job_id:
+        await get_job_store(OUTPUT_DIR).update(
+            job_id,
+            remote_media_ids=list(media_ids),
+            project_id=project_id,
+            client_id=x_client_id,
+            prompt=req.prompt,
+        )
+
+    downloaded = await _download_video_media(active_bridge, media_ids, project_id, req.prompt)
+    if requested_n != len(downloaded["data"]):
+        downloaded["note"] = (
+            f"Requested {requested_n} video(s); generated {len(downloaded['data'])} "
+            f"(each {req.duration}s video costs {cost_each} credits)."
+        )
+    return downloaded
+
+
+async def _download_video_media(active_bridge, media_ids, project_id, prompt):
+    """Poll and download remote media IDs that were already paid/submitted."""
+    from flow_engine.generators.common import poll_status, download_video
+
     # Poll for status of all videos and download them in parallel
     data_outputs = []
     timestamp = int(time.time())
@@ -622,7 +694,7 @@ async def _generate_video(req: VideoGenerationRequest, x_client_id: Optional[str
             await append_to_history(
                 "video",
                 r["url"],
-                req.prompt,
+                prompt,
                 r.get("media_id"),
                 r.get("r2_key"),
                 local_path=r.get("local_path"),
@@ -636,9 +708,4 @@ async def _generate_video(req: VideoGenerationRequest, x_client_id: Optional[str
         "created": timestamp,
         "data": data_outputs
     }
-    if requested_n != len(data_outputs):
-        resp["note"] = (
-            f"Requested {requested_n} video(s); generated {len(data_outputs)} "
-            f"(each {req.duration}s video costs {cost_each} credits)."
-        )
     return resp
