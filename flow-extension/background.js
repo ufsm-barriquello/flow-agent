@@ -340,6 +340,8 @@ async function connectToAgent() {
 
       if (msg.method === 'api_request') {
         await handleApiRequest(msg);
+      } else if (msg.method === 'get_media_url') {
+        await handleGetMediaUrl(msg);
       } else if (msg.method === 'trpc_request') {
         await handleTrpcRequest(msg);
       } else if (msg.method === 'upload_video') {
@@ -850,6 +852,21 @@ async function handleApiRequest(msg) {
 
   chrome.storage.local.set({ metrics });
   setState('idle');
+}
+
+async function handleGetMediaUrl(msg) {
+  const { id, params } = msg;
+  const mediaId = params?.media_id;
+  if (!mediaId) { sendToAgent({ id, error: 'MISSING_MEDIA_ID' }); return; }
+  try {
+    const url = new URL('https://labs.google/fx/api/trpc/media.getMediaUrlRedirect');
+    url.searchParams.set('name', mediaId);
+    const response = await fetch(url.toString(), { credentials: 'include', redirect: 'follow' });
+    if (!response.ok) { sendToAgent({ id, status: response.status, error: `MEDIA_URL_HTTP_${response.status}` }); return; }
+    sendToAgent({ id, status: 200, result: { url: response.url } });
+  } catch (error) {
+    sendToAgent({ id, error: `MEDIA_URL_FAILED: ${error.message}` });
+  }
 }
 
 // ─── State & Popup ──────────────────────────────────────────
